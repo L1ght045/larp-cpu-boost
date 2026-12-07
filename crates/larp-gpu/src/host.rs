@@ -5390,14 +5390,16 @@ fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
 fn across(
     queue: usize,
     t: &Touch,
-    flights: &[(u64, Option<&Touch>)],
+    flights: &mut dyn Iterator<Item = (u64, Option<&Touch>)>,
     waited: u64,
     floor: u64,
 ) -> (u64, Option<(u64, [u32; 2])>) {
     let mut shared = 0;
     let mut pairs = [0u64; 3];
     let (mut latest, mut found) = (0, [0u32; 2]);
-    for &(fence, other) in flights {
+    let mut last = None;
+    for (fence, other) in flights {
+        last = Some((fence, other));
         let Some(other) = other else {
             shared = fence;
             continue;
@@ -5418,7 +5420,7 @@ fn across(
         }
     }
     crate::queues::unordered(queue, pairs);
-    if let Some(&(fence, Some(newest))) = flights.last()
+    if let Some((fence, Some(newest))) = last
         && fence > waited
     {
         let n = untold(t, newest);
@@ -8655,18 +8657,20 @@ impl Host {
         // the queue is held, which the line's lock must not be taken under.
         let air = self
             .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
+                let mut latest = None;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
-                        ),
-                        _ => named = None,
+                for (fence, t) in flights {
+                    if fence > waited {
+                        latest = Some(fence);
+                        match (t, named.as_mut()) {
+                            (Some(t), Some(n)) => n.extend(
+                                t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            ),
+                            _ => named = None,
+                        }
                     }
                 }
-                Some((latest, named))
+                latest.map(|l| (l, named))
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -9945,7 +9949,12 @@ impl Host {
     /// touches (`None`: not known), given to `f` under the line's lock,
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
-    fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+    fn flights<R>(
+        &self,
+        of: usize,
+        floor: u64,
+        f: impl for<'a> FnOnce(&mut dyn Iterator<Item = (u64, Option<&'a Touch>)>, u64) -> R,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
@@ -9955,18 +9964,16 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
+        let mut flights = line
             .line
             .iter()
             .filter_map(|item| match item {
                 Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
                 _ => None,
             })
-            .collect();
-        if flights.is_empty() {
-            return None;
-        }
-        Some(f(&flights, waited))
+            .peekable();
+        flights.peek()?;
+        Some(f(&mut flights, waited))
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -9979,9 +9986,17 @@ impl Host {
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            let mut latest = None;
+            let mut any_untold = false;
+            for (fence, t) in flights {
+                if fence > waited {
+                    latest = Some(fence);
+                    if t.is_none_or(&touches) {
+                        any_untold = true;
+                    }
+                }
+            }
+            latest.map(|l| (l, any_untold))
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };

@@ -1,12 +1,22 @@
-# larp (Community Enhanced Fork)
+# larp-cpu-boost (NVIDIA GPU + 3.70 GHz CPU Edition)
 
+[![Fork](https://img.shields.io/badge/fork-L1ght045%2Flarp--cpu--boost-76b900?logo=nvidia)](https://github.com/L1ght045/larp-cpu-boost)
+[![GitHub Profile](https://img.shields.io/badge/GitHub-L1ght045-181717?logo=github)](https://github.com/L1ght045)
 [![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/gamingwithhomie/larp?label=latest%20stable)](https://github.com/gamingwithhomie/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+An **NVIDIA GPU + 3.70 GHz CPU-optimized** fork of [larp](https://github.com/larpcity/larp) (itself based on [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
+
+### What's Optimized in `larp-cpu-boost`
+- **3.70 GHz CPU Hot-Path Optimizations:**
+  - **64-bit `SlotBits` dynamic descriptor allocator** (`crates/larp-gpu/src/descriptor/host.rs`): replaces byte-by-byte `Vec<bool>` scanning with word-level `u64` bitset scans (`trailing_zeros` / `trailing_ones`) and 8x smaller cache footprint.
+  - **Lock-free `is_buffer` fast path + `FastSet`** (`crates/larp-gpu/src/descriptor/host.rs`): skips `buffers` and `changed` mutexes for non-buffer descriptor slots.
+  - **Zero-allocation queue flight checks** (`crates/larp-gpu/src/host.rs`): eliminates per-submission `Vec` allocations in `HostQueue::flights`, `graphics_send`, and `across`.
+  - **Per-heap `HEAP_PICKS` locking & scratch buffer reuse** (`crates/larp-gpu/src/draw.rs`): avoids holding a global mutex across `heap_buffers` passes and reuses `scratch_slots` across frames.
+  - **Sharded `FastMap` / fast integer hashing** (`apps/larp/src/subrender.rs`, `apps/larp/src/mips.rs`, `crates/larp-hle/src/modules/xasync.rs`): 16-way sharding and fast non-cryptographic hashing in place of SipHash on hot worker-thread hooks and HLE async calls.
+- **NVIDIA GPU Version (`[profile.nvidia]`):**
+  - Dedicated `[profile.nvidia]` in `Cargo.toml` (`lto = "fat"`, `codegen-units = 1`) and `tools/build-nvidia.ps1` targeting AVX2/FMA/BMI2 for maximum cross-crate inlining on Windows NVIDIA systems (DLSS, Streamline FG, Reflex, `nv-profile`, and NVAPI CVV).
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
@@ -132,6 +142,17 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
+### NVIDIA GPU + 3.70 GHz CPU Build (`profile.nvidia`)
+
+For Windows NVIDIA GPUs on 3.70 GHz+ x86-64 CPUs (full LTO, single codegen unit, AVX2/FMA/BMI2):
+
+```powershell
+.\tools\build-nvidia.ps1
+# Or target your exact local CPU microarchitecture:
+.\tools\build-nvidia.ps1 -NativeCpu
+# Then copy target\nvidia\larp.exe into your Larp\bin\ folder!
+```
+
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 
 ---
@@ -153,4 +174,15 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+
+---
+
+## More Projects by [L1ght045](https://github.com/L1ght045)
+
+Check out my other repositories on **[github.com/L1ght045](https://github.com/L1ght045)**:
+
+- **[`larp-cpu-boost`](https://github.com/L1ght045/larp-cpu-boost)** — CPU & NVIDIA GPU optimized fork of `larp` for 3.70 GHz CPUs.
+- **[`Crunchyfin`](https://github.com/L1ght045/Crunchyfin)** — JavaScript project.
+- **[`ios-sweet`](https://github.com/L1ght045/ios-sweet)** — iOS 16 userland + BlackviewBV5300 tooling (Python).
+- **[`lcqt2`](https://github.com/L1ght045/lcqt2)** — LunarQT2 Revival (Kotlin).
 

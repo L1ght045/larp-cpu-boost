@@ -346,7 +346,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
-            picks.entry(at).or_insert_with(Picks::default);
+            picks.entry(at).or_default();
         }
     }
     drop(heaps);
@@ -1703,7 +1703,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), crate::host::FastSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1712,6 +1712,8 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// Reused scratch buffer for the slot list in `heap_buffers`.
+    scratch_slots: Vec<u32>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1728,7 +1730,7 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
+static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, std::sync::Arc<std::sync::Mutex<Picks>>>>> =
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
@@ -3765,11 +3767,14 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = kept
-            .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
-            .or_default();
+        let heap_picks = {
+            let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_or_insert_with(Default::default)
+                .entry(std::ptr::from_ref(host) as usize)
+                .or_default()
+                .clone()
+        };
+        let mut picks = heap_picks.lock().unwrap_or_else(|e| e.into_inner());
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -3777,7 +3782,9 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        let mut slots = std::mem::take(&mut picks.scratch_slots);
+        slots.clear();
+        slots.extend(host.buffer_changes());
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -3940,7 +3947,10 @@ impl State {
             .values()
             .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
             .collect();
-        drop(kept);
+        let slot_count = slots.len() as u64;
+        slots.clear();
+        picks.scratch_slots = slots;
+        drop(picks);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3967,7 +3977,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[0].fetch_add(slot_count, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3977,7 +3987,7 @@ impl State {
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::debug!(
-                slots = slots.len(),
+                slots = slot_count,
                 views,
                 copies = spans.len(),
                 mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
@@ -7807,8 +7817,8 @@ mod tests {
         {
             let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
-            picks.insert(gone, Picks::default());
-            picks.insert(kept, Picks::default());
+            picks.insert(gone, Default::default());
+            picks.insert(kept, Default::default());
         }
 
         forget_heap_at(gone);

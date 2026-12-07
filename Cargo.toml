@@ -83,3 +83,10 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# NVIDIA GPU + 3.70 GHz CPU-optimized build: full LTO and single codegen unit
+# for maximum cross-crate inlining on hot HLE/GPU dispatch paths.
+[profile.nvidia]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

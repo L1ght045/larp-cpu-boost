@@ -495,11 +495,37 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl std::hash::Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastU64Hash = std::hash::BuildHasherDefault<FastU64Hasher>;
+type FastU64Map<V> = HashMap<u64, V, FastU64Hash>;
+type FastU64Set = HashSet<u64, FastU64Hash>;
+
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: LazyLock<Mutex<FastU64Map<u32>>> = LazyLock::new(|| Mutex::new(FastU64Map::default()));
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: LazyLock<Mutex<FastU64Set>> = LazyLock::new(|| Mutex::new(FastU64Set::default()));
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -2183,7 +2209,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<FastU64Map<Box<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2244,7 +2270,7 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
 /// (`layer::memory_start`), by handle, for [`rows_from_memory`]: from the
 /// first object that reads the texture to the texture's release
 /// ([`release`]). Shared, so a release leaves a reader its bytes.
-static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
+static ROWS_MEMORY: LazyLock<std::sync::RwLock<FastU64Map<std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;

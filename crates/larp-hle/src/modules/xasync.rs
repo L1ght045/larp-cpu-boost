@@ -812,11 +812,42 @@ impl Call {
     }
 }
 
-/// Calls by block address.
-static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct FastPtrHasher(u64);
+
+impl std::hash::Hasher for FastPtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastPtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastPtrHasher>>;
+
+const CALL_SHARDS: usize = 16;
+
+/// Calls by block address (sharded to avoid global contention and SipHash).
+static CALLS: LazyLock<[Mutex<FastPtrMap<usize, Arc<Call>>>; CALL_SHARDS]> = LazyLock::new(Default::default);
+
+#[inline]
+fn calls_for(block: usize) -> &'static Mutex<FastPtrMap<usize, Arc<Call>>> {
+    &CALLS[(block >> 4) & (CALL_SHARDS - 1)]
+}
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
-    lock(&CALLS).get(&(block as usize)).cloned()
+    lock(calls_for(block as usize)).get(&(block as usize)).cloned()
 }
 
 /// The block's status and result-size words.
@@ -853,7 +884,7 @@ pub fn XAsyncBegin(
         finished: Condvar::new(),
     });
     {
-        let mut calls = lock(&CALLS);
+        let mut calls = lock(calls_for(block as usize));
         if calls.contains_key(&(block as usize)) {
             return E_INVALIDARG;
         }
@@ -956,7 +987,7 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         // `status(block)` is still `E_PENDING`, and removal precedes
         // `status.store` so a caller seeing the terminal status can reuse
         // `block` immediately.
-        let mut calls = lock(&CALLS);
+        let mut calls = lock(calls_for(block as usize));
         let mut state = lock(&call.state);
         if release_now
             && calls
@@ -1040,7 +1071,7 @@ pub fn XAsyncGetResult(
     // `OP_GET_RESULT` against `OP_CLEANUP`, while leaving the call intact on
     // retriable validation errors (`E_INVALIDARG`, `E_NOT_SUFFICIENT_BUFFER`).
     let call = {
-        let mut calls = lock(&CALLS);
+        let mut calls = lock(calls_for(block as usize));
         let Some(call) = calls.get(&(block as usize)) else {
             return E_ILLEGAL_METHOD_CALL;
         };
